@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
+import GPDay2 from './components/GPDay2';
 import Token from './components/Token';
 import Tournament from './components/Tournament';
 import Player from './components/Player';
@@ -13,11 +14,13 @@ export default function HomePage() {
   const [password, setPassword] = useState<string>('');
   const [authError, setAuthError] = useState<boolean>(false);
 
-  const [activeMode, setActiveMode] = useState<number>(1);
+  // ✨ 初期表示を一番上の「GP Day2」(id: 0) に変更
+  const [activeMode, setActiveMode] = useState<number>(0);
   const [isMenuOpen, setIsMenuOpen] = useState<boolean>(false);
 
-  // ✨ 各モードの定義（ページ6「コード変換」を追加、アイコンに Icon5.png を指定）
+  // ✨ 各モードの定義（一番上に「GP Day2」を追加）
   const modes = [
+    { id: 0, name: 'GP Day2', icon: '/Images/subIcon1.png' },
     { id: 1, name: 'トークン', icon: '/Images/subIcon1.png' },
     { id: 2, name: 'トーナメント表', icon: '/Images/subIcon2.png' },
     { id: 3, name: 'プレイヤーデータ', icon: '/Images/subIcon3.png' },
@@ -173,12 +176,13 @@ export default function HomePage() {
       </nav>
 
       <main style={{ padding: '8px', maxWidth: '480px', margin: '0 auto' }}>
+        {activeMode === 0 && <GPDay2 />} {/* 👈 追加：GP Day2画面の表示 */}
         {activeMode === 1 && <Token />}
         {activeMode === 2 && <Tournament />}
         {activeMode === 3 && <Player />}
         {activeMode === 4 && <Probability />}
         {activeMode === 5 && <Minigame />}
-        {activeMode === 6 && <CodeConverter />} {/* 👈 追加：コード変換画面の表示 */}
+        {activeMode === 6 && <CodeConverter />}
       </main>
     </div>
   );
