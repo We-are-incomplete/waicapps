@@ -1,15 +1,110 @@
-// 🟦 PATCH: 複数人の同時編集に備え、編集箇所（1プレイヤー分、または1試合の勝敗）のみを上書き
-export async function PATCH(request: NextRequest) {
+// app/api/tournament/route.ts
+import { NextRequest, NextResponse } from 'next/server';
+import { google } from 'googleapis';
+
+const WARNING_HEADER = {
+  'X-Usage-Warning': 'This API is for internal use only. Unauthorized access is prohibited.',
+};
+const SHEET_NAME = 'tournament';
+
+function authenticateRequest(request: NextRequest) {
+  const apiKey = request.headers.get('X-API-KEY');
+  return apiKey === process.env.NEXT_PUBLIC_API_KEY;
+}
+
+function getGoogleAuth() {
+  return new google.auth.JWT({
+    email: process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL,
+    key: process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, '\n'),
+    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+  });
+}
+
+// 🟩 GET: イベント指定がない場合は最新のイベントを取得。指定がある場合はそのイベントを取得
+export async function GET(request: NextRequest) {
   if (!authenticateRequest(request)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: WARNING_HEADER });
   }
 
   try {
-    const body = await request.json();
-    const { eventName, patchType, player, winnerPatch } = body;
-    const trimmedEvent = String(eventName || '').trim();
+    const { searchParams } = new URL(request.url);
+    const requestedEvent = searchParams.get('event'); // 指定なしの場合は null / 空文字
 
-    if (!trimmedEvent || !patchType) {
+    const auth = getGoogleAuth();
+    const sheets = google.sheets({ version: 'v4', auth });
+    const spreadsheetId = process.env.SPREADSHEET_ID;
+
+    const response = await sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range: `${SHEET_NAME}!A2:G`,
+    });
+
+    const rows = response.data.values || [];
+
+    // シートの末尾（最新）からたどってイベント一覧を作成（重複除外）
+    const eventsOrder: string[] = [];
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const ev = rows[i]?.[0];
+      if (ev && !eventsOrder.includes(ev)) {
+        eventsOrder.push(ev);
+      }
+    }
+
+    // 取得対象のイベント名を決定（未指定なら一番新しいイベント）
+    const targetEvent = requestedEvent || eventsOrder[0] || 'GP Day2';
+
+    const players: {
+      id: number;
+      name: string;
+      deck: string;
+      detail: string;
+      isEliminated: boolean;
+      colorIndex: number;
+    }[] = [];
+
+    for (const row of rows) {
+      const [eventName, id, name, deck, detail, isEliminated, colorIndex] = row;
+      if (eventName === targetEvent) {
+        players.push({
+          id: Number(id) || players.length + 1,
+          name: name || '',
+          deck: deck || '',
+          detail: detail || '',
+          isEliminated: isEliminated === 'TRUE' || isEliminated === 'true',
+          colorIndex: Number(colorIndex) || 0,
+        });
+      }
+    }
+
+    players.sort((a, b) => a.id - b.id);
+
+    return NextResponse.json(
+      {
+        eventName: targetEvent,
+        events: eventsOrder,
+        players: players.length === 16 ? players : null,
+      },
+      { headers: WARNING_HEADER }
+    );
+  } catch (error: any) {
+    console.error('GET /api/tournament Error:', error);
+    return NextResponse.json(
+      { error: 'データの取得に失敗しました' },
+      { status: 500, headers: WARNING_HEADER }
+    );
+  }
+}
+
+// 🟨 POST: 同じイベント名があれば上書きし、シート末尾（最新）に配置して保存
+export async function POST(request: NextRequest) {
+  if (!authenticateRequest(request)) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: WARNING_HEADER });
+  }
+
+  try {
+    const { eventName, players } = await request.json();
+    const trimmedEvent = String(eventName || '').trim();
+    if (!trimmedEvent || !Array.isArray(players)) {
       return NextResponse.json(
         { error: 'Invalid payload' },
         { status: 400, headers: WARNING_HEADER }
@@ -22,134 +117,46 @@ export async function PATCH(request: NextRequest) {
 
     const response = await sheets.spreadsheets.values.get({
       spreadsheetId,
-      range: `${SHEET_NAME}!A2:H`,
+      range: `${SHEET_NAME}!A2:G`,
     });
 
-    const rows = response.data.values || [];
+    const existingRows = response.data.values || [];
+    // 同名イベントの古い行を除外（上書きのため）
+    const otherEventRows = existingRows.filter((row) => (row[0] || '').trim() !== trimmedEvent);
 
-    // ─── ① 1プレイヤー分のみピンポイント更新 ───
-    if (patchType === 'player' && player) {
-      const targetRowIndex = rows.findIndex(
-        (row) =>
-          (row[0] || '').trim() === trimmedEvent &&
-          Number(row[1]) === Number(player.id)
-      );
+    // 今回のイベントの16行を作成
+    const newEventRows = players.map((p: any) => [
+      trimmedEvent,
+      String(p.id),
+      p.name || '',
+      p.deck || '',
+      p.detail || '',
+      p.isEliminated ? 'TRUE' : 'FALSE',
+      String(p.colorIndex ?? 0),
+    ]);
 
-      if (targetRowIndex === -1) {
-        return NextResponse.json(
-          { error: '対象のプレイヤー行が見つかりません（先にイベントを保存してください）' },
-          { status: 404, headers: WARNING_HEADER }
-        );
-      }
+    // 末尾に追加することで「最新のイベント」になる
+    const mergedRows = [...otherEventRows, ...newEventRows];
 
-      const sheetRow = targetRowIndex + 2; // A2スタートのため +2
+    await sheets.spreadsheets.values.clear({
+      spreadsheetId,
+      range: `${SHEET_NAME}!A2:G`,
+    });
 
-      // 名前・デッキ・詳細（C〜E列）と色（G列）のみ更新。H列の勝敗や他プレイヤー行は触らない
-      await sheets.spreadsheets.values.batchUpdate({
-        spreadsheetId,
-        requestBody: {
-          valueInputOption: 'USER_ENTERED',
-          data: [
-            {
-              range: `${SHEET_NAME}!C${sheetRow}:E${sheetRow}`,
-              values: [[player.name || '', player.deck || '', player.detail || '']],
-            },
-            {
-              range: `${SHEET_NAME}!G${sheetRow}`,
-              values: [[String(player.colorIndex ?? 0)]],
-            },
-          ],
-        },
-      });
+    await sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `${SHEET_NAME}!A2`,
+      valueInputOption: 'USER_ENTERED',
+      requestBody: {
+        values: mergedRows,
+      },
+    });
 
-      return NextResponse.json({ success: true }, { headers: WARNING_HEADER });
-    }
-
-    // ─── ② 1試合の勝敗のみピンポイント更新 ───
-    if (patchType === 'winner' && winnerPatch) {
-      // イベントの先頭行（id === 1 の行、または最初にヒットした行）を特定
-      const targetRowIndex = rows.findIndex(
-        (row) => (row[0] || '').trim() === trimmedEvent
-      );
-
-      if (targetRowIndex === -1) {
-        return NextResponse.json(
-          { error: '対象のイベントが見つかりません（先にイベントを保存してください）' },
-          { status: 404, headers: WARNING_HEADER }
-        );
-      }
-
-      const sheetRow = targetRowIndex + 2;
-      const currentWinnersJson = rows[targetRowIndex]?.[7];
-      let latestWinners = {
-        r1: Array(8).fill(null) as (number | null)[],
-        r2: Array(4).fill(null) as (number | null)[],
-        r3: Array(2).fill(null) as (number | null)[],
-        final: null as number | null,
-        third: null as number | null,
-      };
-
-      if (currentWinnersJson) {
-        try {
-          const parsed = JSON.parse(currentWinnersJson);
-          latestWinners = {
-            r1: Array.isArray(parsed.r1) ? [...parsed.r1] : Array(8).fill(null),
-            r2: Array.isArray(parsed.r2) ? [...parsed.r2] : Array(4).fill(null),
-            r3: Array.isArray(parsed.r3) ? [...parsed.r3] : Array(2).fill(null),
-            final: parsed.final ?? null,
-            third: parsed.third ?? null,
-          };
-        } catch {
-          // パース失敗時は初期状態から上書き
-        }
-      }
-
-      // 該当する1試合分だけを最新データへマージし、影響する下位ラウンドのみクリア
-      const { roundKey, matchIndex, winnerId } = winnerPatch;
-      if (roundKey === 'r1') {
-        latestWinners.r1[matchIndex] = winnerId;
-        const r2Idx = Math.floor(matchIndex / 2);
-        latestWinners.r2[r2Idx] = null;
-        const r3Idx = Math.floor(r2Idx / 2);
-        latestWinners.r3[r3Idx] = null;
-        latestWinners.final = null;
-        latestWinners.third = null;
-      } else if (roundKey === 'r2') {
-        latestWinners.r2[matchIndex] = winnerId;
-        const r3Idx = Math.floor(matchIndex / 2);
-        latestWinners.r3[r3Idx] = null;
-        latestWinners.final = null;
-        latestWinners.third = null;
-      } else if (roundKey === 'r3') {
-        latestWinners.r3[matchIndex] = winnerId;
-        latestWinners.final = null;
-        latestWinners.third = null;
-      } else if (roundKey === 'final') {
-        latestWinners.final = winnerId;
-      } else if (roundKey === 'third') {
-        latestWinners.third = winnerId;
-      }
-
-      await sheets.spreadsheets.values.update({
-        spreadsheetId,
-        range: `${SHEET_NAME}!H${sheetRow}`,
-        valueInputOption: 'USER_ENTERED',
-        requestBody: {
-          values: [[JSON.stringify(latestWinners)]],
-        },
-      });
-
-      return NextResponse.json(
-        { success: true, winners: latestWinners },
-        { headers: WARNING_HEADER }
-      );
-    }
-
-    return NextResponse.json({ error: 'Invalid patchType' }, { status: 400, headers: WARNING_HEADER });
+    return NextResponse.json({ success: true, eventName: trimmedEvent }, { headers: WARNING_HEADER });
   } catch (error: any) {
-    console.error('PATCH /api/tournament Error:', error);
+    console.error('POST /api/tournament Error:', error);
     return NextResponse.json(
-      { error: 'データの部分更新に失敗しました' },
+      { error: 'データの保存に失敗しました' },
       { status: 500, headers: WARNING_HEADER }
     );
   }

@@ -126,7 +126,7 @@ export default function GPDay2() {
     fetchTournamentData();
   }, [fetchTournamentData]);
 
-  // 💾 スプレッドシートへ保存
+  // 💾 スプレッドシートへ全体保存（新規イベント作成時やリセット反映用）
   const handleSaveToSheet = async (
     targetPlayers: PlayerData[] = players,
     targetWinners: WinnersState = winners,
@@ -163,6 +163,74 @@ export default function GPDay2() {
     }
   };
 
+  // 🟦 1プレイヤー分のみを部分更新（同時編集で他の人を消さない）
+  const handleSaveSinglePlayer = async (player: PlayerData) => {
+    setIsSaving(true);
+    setStatusMessage(`プレイヤー #${player.id} を保存中...`);
+    try {
+      const res = await fetch('/api/tournament', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-KEY': process.env.NEXT_PUBLIC_API_KEY || '',
+        },
+        credentials: 'include',
+        body: JSON.stringify({
+          eventName,
+          patchType: 'player',
+          player,
+        }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `HTTPエラー: ${res.status}`);
+      }
+      setStatusMessage(`✅ プレイヤー #${player.id} を保存しました`);
+      setTimeout(() => setStatusMessage(''), 2500);
+    } catch (e: any) {
+      console.error(e);
+      setStatusMessage(`⚠️ ${e.message || '保存に失敗しました'}`);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // 🟦 1試合の勝敗のみを部分更新（サーバー側の最新 winners とマージ）
+  const handleSaveWinnerPatch = async (
+    roundKey: 'r1' | 'r2' | 'r3' | 'final' | 'third',
+    matchIndex: number,
+    winnerId: number | null
+  ) => {
+    try {
+      const res = await fetch('/api/tournament', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-KEY': process.env.NEXT_PUBLIC_API_KEY || '',
+        },
+        credentials: 'include',
+        body: JSON.stringify({
+          eventName,
+          patchType: 'winner',
+          winnerPatch: { roundKey, matchIndex, winnerId },
+        }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `HTTPエラー: ${res.status}`);
+      }
+      const data = await res.json();
+      if (data.winners) {
+        setWinners(data.winners);
+      }
+      setStatusMessage('✅ 勝敗を更新しました');
+      setTimeout(() => setStatusMessage(''), 2000);
+    } catch (e: any) {
+      console.error(e);
+      setStatusMessage(`⚠️ ${e.message || '勝敗の更新に失敗しました'}`);
+    }
+  };
+
   // IDからプレイヤー取得
   const getPlayerById = (id: number | null): PlayerData | null => {
     if (id === null) return null;
@@ -178,12 +246,14 @@ export default function GPDay2() {
     return wId === p1Id ? p2Id : p1Id;
   };
 
-  // 勝利の選択 / 解除（下のラウンドと整合性を保つため、変更があった場合は以降をリセット）
+  // 勝利の選択 / 解除（1試合分のみを部分更新）
   const handleSelectWinner = (
     roundKey: 'r1' | 'r2' | 'r3' | 'final' | 'third',
     matchIndex: number,
     playerId: number
   ) => {
+    let nextWinnerId: number | null = playerId;
+
     setWinners((prev) => {
       const next: WinnersState = {
         r1: [...prev.r1],
@@ -194,32 +264,36 @@ export default function GPDay2() {
       };
 
       if (roundKey === 'r1') {
-        next.r1[matchIndex] = prev.r1[matchIndex] === playerId ? null : playerId;
+        nextWinnerId = prev.r1[matchIndex] === playerId ? null : playerId;
+        next.r1[matchIndex] = nextWinnerId;
         const r2Idx = Math.floor(matchIndex / 2);
         next.r2[r2Idx] = null;
-        const r3Idx = Math.floor(r2Idx / 2);
-        next.r3[r3Idx] = null;
+        next.r3[Math.floor(r2Idx / 2)] = null;
         next.final = null;
         next.third = null;
       } else if (roundKey === 'r2') {
-        next.r2[matchIndex] = prev.r2[matchIndex] === playerId ? null : playerId;
-        const r3Idx = Math.floor(matchIndex / 2);
-        next.r3[r3Idx] = null;
+        nextWinnerId = prev.r2[matchIndex] === playerId ? null : playerId;
+        next.r2[matchIndex] = nextWinnerId;
+        next.r3[Math.floor(matchIndex / 2)] = null;
         next.final = null;
         next.third = null;
       } else if (roundKey === 'r3') {
-        next.r3[matchIndex] = prev.r3[matchIndex] === playerId ? null : playerId;
+        nextWinnerId = prev.r3[matchIndex] === playerId ? null : playerId;
+        next.r3[matchIndex] = nextWinnerId;
         next.final = null;
         next.third = null;
       } else if (roundKey === 'final') {
-        next.final = prev.final === playerId ? null : playerId;
+        nextWinnerId = prev.final === playerId ? null : playerId;
+        next.final = nextWinnerId;
       } else if (roundKey === 'third') {
-        next.third = prev.third === playerId ? null : playerId;
+        nextWinnerId = prev.third === playerId ? null : playerId;
+        next.third = nextWinnerId;
       }
 
-      handleSaveToSheet(players, next, eventName);
       return next;
     });
+
+    handleSaveWinnerPatch(roundKey, matchIndex, nextWinnerId);
   };
 
   // 設定モードでの入力更新
@@ -339,6 +413,18 @@ export default function GPDay2() {
         winnerId: winners.third,
       },
     ];
+  };
+
+  // 各対戦カードの下に入れる隙間（marginBottom）を計算
+  const getMatchGap = (roundKey: 'r1' | 'r2' | 'r3' | 'final' | 'third', matchIndex: number): string => {
+    if (roundKey === 'r1') {
+      if (matchIndex === 1 || matchIndex === 5) return '14px'; // M2とM3、M6とM7の間（小さい隙間）
+      if (matchIndex === 3) return '28px';                     // M4とM5の間（大きい隙間）
+    }
+    if (roundKey === 'r2') {
+      if (matchIndex === 1) return '14px';                     // M3 vs M4 と M5 vs M6 の間（小さい隙間）
+    }
+    return '0px';
   };
 
   const currentMatches = getCurrentMatches();
@@ -533,6 +619,7 @@ export default function GPDay2() {
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '8px',
+                    marginBottom: getMatchGap(match.roundKey, match.matchIndex),
                   }}
                 >
                   <div style={{ fontSize: '11px', fontWeight: 'bold', color: '#868e96' }}>
@@ -896,6 +983,25 @@ export default function GPDay2() {
                         fontFamily: 'inherit',
                       }}
                     />
+
+                    <button
+                      type="button"
+                      onClick={() => handleSaveSinglePlayer(player)}
+                      disabled={isSaving}
+                      style={{
+                        alignSelf: 'flex-end',
+                        padding: '6px 12px',
+                        fontSize: '12px',
+                        fontWeight: 'bold',
+                        color: '#0070f3',
+                        backgroundColor: '#fff',
+                        border: '1px solid #0070f3',
+                        borderRadius: '6px',
+                        cursor: isSaving ? 'not-allowed' : 'pointer',
+                      }}
+                    >
+                      このプレイヤーのみ保存
+                    </button>
                   </div>
                 );
               })}
